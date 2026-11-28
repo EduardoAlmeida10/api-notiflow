@@ -11,3 +11,20 @@ export class NotificationEnqueueError extends Error {
     this.name = 'NotificationEnqueueError';
   }
 }
+
+export class NotificationIdempotencyConflictError extends Error {
+  constructor() {
+    super('A chave de idempotência já foi utilizada com outro conteúdo');
+    this.name = 'NotificationIdempotencyConflictError';
+  }
+}
+
+export class NotificationIdempotencyRaceError extends Error {
+  constructor() {
+    super(
+      'A chave de idempotência foi utilizada por uma solicitação concorrente',
+    );
+
+    this.name = 'NotificationIdempotencyRaceError';
+  }
+}
