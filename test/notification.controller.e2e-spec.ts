@@ -165,6 +165,10 @@ describe('POST /api/notifications (integração)', () => {
     }
   });
 
+  // =========================================================
+  // E6 — TESTES ORIGINAIS
+  // =========================================================
+
   it('registra e enfileira uma notificação válida', async () => {
     const { application, apiKey } = await createApplication();
     const template = await createTemplate(application.id);
@@ -289,5 +293,255 @@ describe('POST /api/notifications (integração)', () => {
     expect(notifications).toHaveLength(1);
     expect(notifications[0].status).toBe('PENDING');
     expect(queue.jobs).toHaveLength(0);
+  });
+
+  // =========================================================
+  // E7 — TESTES DE IDEMPOTÊNCIA
+  // =========================================================
+
+  it('retorna a mesma notificação para chave e conteúdo iguais', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const payload = {
+      templateId: template.id,
+      recipient: 'cliente@exemplo.com',
+      data: {
+        nome: 'Eduardo',
+        pedido: '1234',
+      },
+    };
+
+    const idempotencyKey = `pedido-${randomUUID()}`;
+
+    const first = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send(payload)
+      .expect(202);
+
+    const second = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send({
+        ...payload,
+        data: {
+          pedido: '1234',
+          nome: 'Eduardo',
+        },
+      })
+      .expect(202);
+
+    expect(second.body.id).toBe(first.body.id);
+
+    const notifications = await prisma.notification.findMany({
+      where: {
+        applicationId: application.id,
+        idempotencyKey,
+      },
+    });
+
+    expect(notifications).toHaveLength(1);
+    expect(queue.jobs).toEqual([first.body.id]);
+  });
+
+  it('retorna 409 quando a chave possui conteúdo diferente', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const idempotencyKey = `pedido-${randomUUID()}`;
+
+    const payload = {
+      templateId: template.id,
+      recipient: 'cliente@exemplo.com',
+      data: {
+        pedido: '1234',
+      },
+    };
+
+    const first = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send(payload)
+      .expect(202);
+
+    const response = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send({
+        ...payload,
+        data: {
+          pedido: '9999',
+        },
+      })
+      .expect(409);
+
+    expect(response.body.message).toContain('chave de idempotência');
+
+    const notifications = await prisma.notification.findMany({
+      where: {
+        applicationId: application.id,
+        idempotencyKey,
+      },
+    });
+
+    expect(notifications).toHaveLength(1);
+    expect(queue.jobs).toEqual([first.body.id]);
+  });
+
+  it('permite a mesma chave em aplicações diferentes', async () => {
+    const appA = await createApplication();
+    const appB = await createApplication();
+
+    const templateA = await createTemplate(appA.application.id);
+    const templateB = await createTemplate(appB.application.id);
+
+    const idempotencyKey = `pedido-${randomUUID()}`;
+
+    const first = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', appA.apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send({
+        templateId: templateA.id,
+        recipient: 'cliente@exemplo.com',
+        data: { pedido: '1234' },
+      })
+      .expect(202);
+
+    const second = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', appB.apiKey)
+      .set('X-Idempotency-Key', idempotencyKey)
+      .send({
+        templateId: templateB.id,
+        recipient: 'cliente@exemplo.com',
+        data: { pedido: '1234' },
+      })
+      .expect(202);
+
+    expect(first.body.id).not.toBe(second.body.id);
+
+    const notifications = await prisma.notification.findMany({
+      where: {
+        idempotencyKey,
+        applicationId: {
+          in: [appA.application.id, appB.application.id],
+        },
+      },
+    });
+
+    expect(notifications).toHaveLength(2);
+
+    expect(
+      notifications.map((notification) => notification.applicationId).sort(),
+    ).toEqual([appA.application.id, appB.application.id].sort());
+
+    expect(queue.jobs).toHaveLength(2);
+  });
+
+  it('mantém uma única notificação em requisições simultâneas iguais', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const idempotencyKey = `concorrencia-${randomUUID()}`;
+
+    const payload = {
+      templateId: template.id,
+      recipient: 'cliente@exemplo.com',
+      data: {
+        nome: 'Eduardo',
+        pedido: '1234',
+      },
+    };
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer())
+        .post('/api/notifications')
+        .set('X-API-Key', apiKey)
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send(payload),
+
+      request(app.getHttpServer())
+        .post('/api/notifications')
+        .set('X-API-Key', apiKey)
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send(payload),
+    ]);
+
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+
+    expect(first.body.id).toBe(second.body.id);
+
+    const notifications = await prisma.notification.findMany({
+      where: {
+        applicationId: application.id,
+        idempotencyKey,
+      },
+    });
+
+    expect(notifications).toHaveLength(1);
+
+    expect(queue.jobs).toEqual([notifications[0].id]);
+  });
+
+  it('retorna conflito em requisições simultâneas com conteúdos diferentes', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const idempotencyKey = `concorrencia-${randomUUID()}`;
+
+    const basePayload = {
+      templateId: template.id,
+      recipient: 'cliente@exemplo.com',
+    };
+
+    const responses = await Promise.all([
+      request(app.getHttpServer())
+        .post('/api/notifications')
+        .set('X-API-Key', apiKey)
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send({
+          ...basePayload,
+          data: { pedido: '1234' },
+        }),
+
+      request(app.getHttpServer())
+        .post('/api/notifications')
+        .set('X-API-Key', apiKey)
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send({
+          ...basePayload,
+          data: { pedido: '9999' },
+        }),
+    ]);
+
+    const statuses = responses.map((response) => response.status).sort();
+
+    expect(statuses).toEqual([202, 409]);
+
+    const notifications = await prisma.notification.findMany({
+      where: {
+        applicationId: application.id,
+        idempotencyKey,
+      },
+    });
+
+    expect(notifications).toHaveLength(1);
+
+    const successfulResponse = responses.find(
+      (response) => response.status === 202,
+    );
+
+    expect(successfulResponse).toBeDefined();
+
+    expect(successfulResponse?.body.id).toBe(notifications[0].id);
+
+    expect(queue.jobs).toEqual([notifications[0].id]);
   });
 });
