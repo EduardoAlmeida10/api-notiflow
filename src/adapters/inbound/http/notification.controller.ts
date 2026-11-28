@@ -1,29 +1,33 @@
 import {
+  BadRequestException,
   Body,
+  ConflictException,
   Controller,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
+  NotFoundException,
   Post,
   ServiceUnavailableException,
-  NotFoundException,
   UseGuards,
   ValidationPipe,
 } from '@nestjs/common';
 
-import { ApiKeyGuard } from './api-key.guard';
-import { CurrentApplication } from './decorators/current-application.decorator';
-import { RequestNotificationDto } from './dto/request-notification.dto';
-
 import type { Application } from '../../../domain/application';
+
+import {
+  NotificationEnqueueError,
+  NotificationIdempotencyConflictError,
+  TemplateNotFoundError,
+} from '../../../application/errors/notification.errors';
 
 import { REQUEST_NOTIFICATION } from '../../../application/tokens/notification.tokens';
 import { RequestNotification } from '../../../application/use-cases/request-notification';
 
-import {
-  NotificationEnqueueError,
-  TemplateNotFoundError,
-} from '../../../application/errors/notification.errors';
+import { ApiKeyGuard } from './api-key.guard';
+import { CurrentApplication } from './decorators/current-application.decorator';
+import { RequestNotificationDto } from './dto/request-notification.dto';
 
 @Controller('notifications')
 @UseGuards(ApiKeyGuard)
@@ -45,13 +49,26 @@ export class NotificationController {
     )
     dto: RequestNotificationDto,
     @CurrentApplication() application: Application,
+    @Headers('x-idempotency-key')
+    idempotencyKey?: string,
   ) {
+    if (idempotencyKey !== undefined) {
+      const validKey = /^[a-zA-Z0-9._-]{1,128}$/.test(idempotencyKey);
+
+      if (!validKey) {
+        throw new BadRequestException(
+          'X-Idempotency-Key deve conter de 1 a 128 caracteres: letras, números, ponto, hífen ou underline',
+        );
+      }
+    }
+
     try {
       const notification = await this.requestNotification.execute({
         applicationId: application.id,
         templateId: dto.templateId,
         recipient: dto.recipient,
         data: dto.data,
+        idempotencyKey,
       });
 
       return {
@@ -62,6 +79,10 @@ export class NotificationController {
     } catch (error) {
       if (error instanceof TemplateNotFoundError) {
         throw new NotFoundException(error.message);
+      }
+
+      if (error instanceof NotificationIdempotencyConflictError) {
+        throw new ConflictException(error.message);
       }
 
       if (error instanceof NotificationEnqueueError) {
