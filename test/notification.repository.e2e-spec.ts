@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ConfigModule } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
+import { NotificationIdempotencyRaceError } from '../src/application/errors/notification.errors';
 
 import {
   NOTIFICATION_REPOSITORY,
@@ -172,9 +173,9 @@ describe('NotificationRepository (integração)', () => {
 
     expect(found).toEqual(created);
 
-    await expect(repository.create(data)).rejects.toMatchObject({
-      code: 'P2002',
-    });
+    await expect(repository.create(data)).rejects.toBeInstanceOf(
+      NotificationIdempotencyRaceError,
+    );
 
     const count = await prisma.notification.count({
       where: {

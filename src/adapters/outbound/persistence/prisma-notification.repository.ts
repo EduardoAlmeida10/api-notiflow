@@ -4,30 +4,50 @@ import type {
   NotificationRepository,
 } from '../../../application/ports/notification.repository';
 import { Notification, NotificationStatus } from '../../../domain/notification';
-import type {
-  Notification as PrismaNotification,
+import {
   Prisma,
+  type Notification as PrismaNotification,
 } from '../../../generated/prisma/client';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service';
+import { NotificationIdempotencyRaceError } from '../../../application/errors/notification.errors';
 
 @Injectable()
 export class PrismaNotificationRepository implements NotificationRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   async create(data: CreateNotificationData): Promise<Notification> {
-    const notification = await this.prisma.notification.create({
-      data: {
-        applicationId: data.applicationId,
-        templateId: data.templateId,
-        recipient: data.recipient,
-        data: data.data as Prisma.InputJsonObject,
-        status: NotificationStatus.PENDING,
-        idempotencyKey: data.idempotencyKey,
-        payloadHash: data.payloadHash,
-      },
-    });
+    try {
+      const notification = await this.prisma.notification.create({
+        data: {
+          applicationId: data.applicationId,
+          templateId: data.templateId,
+          recipient: data.recipient,
+          data: data.data as Prisma.InputJsonObject,
+          status: NotificationStatus.PENDING,
+          idempotencyKey: data.idempotencyKey,
+          payloadHash: data.payloadHash,
+        },
+      });
 
-    return this.toDomain(notification);
+      return this.toDomain(notification);
+    } catch (error) {
+      if (
+        data.idempotencyKey !== null &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const existing = await this.findByIdempotencyKey(
+          data.applicationId,
+          data.idempotencyKey,
+        );
+
+        if (existing) {
+          throw new NotificationIdempotencyRaceError();
+        }
+      }
+
+      throw error;
+    }
   }
 
   async findById(
