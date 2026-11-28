@@ -28,3 +28,10 @@ export class NotificationIdempotencyRaceError extends Error {
     this.name = 'NotificationIdempotencyRaceError';
   }
 }
+
+export class NotificationNotFoundError extends Error {
+  constructor() {
+    super('Notificação não encontrada para esta aplicação');
+    this.name = 'NotificationNotFoundError';
+  }
+}
