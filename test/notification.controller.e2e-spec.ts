@@ -20,7 +20,11 @@ import {
   type NotificationQueue,
 } from '../src/application/ports/notification-queue';
 
-import { REQUEST_NOTIFICATION } from '../src/application/tokens/notification.tokens';
+import {
+  GET_NOTIFICATION,
+  GET_NOTIFICATION_ATTEMPTS,
+  REQUEST_NOTIFICATION,
+} from '../src/application/tokens/notification.tokens';
 import { RequestNotification } from '../src/application/use-cases/request-notification';
 
 import { NotificationController } from '../src/adapters/inbound/http/notification.controller';
@@ -30,6 +34,12 @@ import { PersistenceModule } from '../src/composition/persistence.module';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 
 import { InMemoryNotificationQueue } from './doubles/in-memory-notification-queue';
+import { GetNotificationAttempts } from '../src/application/use-cases/get-notification-attempts';
+import {
+  DELIVERY_ATTEMPT_REPOSITORY,
+  DeliveryAttemptRepository,
+} from '../src/application/ports/delivery-attempt.repository';
+import { GetNotification } from '../src/application/use-cases/get-notification';
 
 @Module({
   imports: [AuthenticationModule, PersistenceModule],
@@ -56,6 +66,24 @@ import { InMemoryNotificationQueue } from './doubles/in-memory-notification-queu
         NOTIFICATION_REPOSITORY,
         NOTIFICATION_QUEUE,
       ],
+    },
+    {
+      provide: GET_NOTIFICATION,
+      useFactory: (notificationRepository: NotificationRepository) =>
+        new GetNotification(notificationRepository),
+      inject: [NOTIFICATION_REPOSITORY],
+    },
+    {
+      provide: GET_NOTIFICATION_ATTEMPTS,
+      useFactory: (
+        notificationRepository: NotificationRepository,
+        deliveryAttemptRepository: DeliveryAttemptRepository,
+      ) =>
+        new GetNotificationAttempts(
+          notificationRepository,
+          deliveryAttemptRepository,
+        ),
+      inject: [NOTIFICATION_REPOSITORY, DELIVERY_ATTEMPT_REPOSITORY],
     },
   ],
 })
@@ -543,5 +571,228 @@ describe('POST /api/notifications (integração)', () => {
     expect(successfulResponse?.body.id).toBe(notifications[0].id);
 
     expect(queue.jobs).toEqual([notifications[0].id]);
+  });
+
+  it('consulta os dados e o status de uma notificação', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const created = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .send({
+        templateId: template.id,
+        recipient: 'cliente@exemplo.com',
+        data: { nome: 'Eduardo' },
+      })
+      .expect(202);
+
+    const response = await request(app.getHttpServer())
+      .get(`/api/notifications/${created.body.id}`)
+      .set('X-API-Key', apiKey)
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      id: created.body.id,
+      templateId: template.id,
+      recipient: 'cliente@exemplo.com',
+      status: 'PENDING',
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+      sentAt: null,
+    });
+
+    expect(response.body).not.toHaveProperty('payloadHash');
+    expect(response.body).not.toHaveProperty('idempotencyKey');
+    expect(response.body).not.toHaveProperty('applicationId');
+  });
+
+  it('retorna lista vazia quando a notificação não possui tentativas', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const created = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .send({
+        templateId: template.id,
+        recipient: 'cliente@exemplo.com',
+        data: { nome: 'Eduardo' },
+      })
+      .expect(202);
+
+    const response = await request(app.getHttpServer())
+      .get(`/api/notifications/${created.body.id}/attempts`)
+      .set('X-API-Key', apiKey)
+      .expect(200);
+
+    expect(response.body).toEqual([]);
+  });
+
+  it('consulta o histórico de tentativas em ordem crescente', async () => {
+    const { application, apiKey } = await createApplication();
+    const template = await createTemplate(application.id);
+
+    const created = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', apiKey)
+      .send({
+        templateId: template.id,
+        recipient: 'cliente@exemplo.com',
+        data: { nome: 'Eduardo' },
+      })
+      .expect(202);
+
+    const notificationId = created.body.id as string;
+
+    // Inserimos em ordem inversa para testar a ordenação da consulta.
+    await prisma.deliveryAttempt.create({
+      data: {
+        notificationId,
+        attemptNumber: 2,
+        status: 'SUCCESS',
+        errorCode: null,
+        errorMessage: null,
+      },
+    });
+
+    await prisma.deliveryAttempt.create({
+      data: {
+        notificationId,
+        attemptNumber: 1,
+        status: 'TEMPORARY_FAILURE',
+        errorCode: 'SMTP_UNAVAILABLE',
+        errorMessage: 'Servidor SMTP indisponível',
+      },
+    });
+
+    const response = await request(app.getHttpServer())
+      .get(`/api/notifications/${notificationId}/attempts`)
+      .set('X-API-Key', apiKey)
+      .expect(200);
+
+    expect(response.body).toHaveLength(2);
+
+    expect(response.body[0]).toMatchObject({
+      id: expect.any(String),
+      notificationId,
+      attemptNumber: 1,
+      status: 'TEMPORARY_FAILURE',
+      errorCode: 'SMTP_UNAVAILABLE',
+      errorMessage: 'Servidor SMTP indisponível',
+      attemptedAt: expect.any(String),
+    });
+
+    expect(response.body[1]).toMatchObject({
+      id: expect.any(String),
+      notificationId,
+      attemptNumber: 2,
+      status: 'SUCCESS',
+      errorCode: null,
+      errorMessage: null,
+      attemptedAt: expect.any(String),
+    });
+  });
+
+  it('rejeita UUID inválido nos endpoints de consulta', async () => {
+    const { apiKey } = await createApplication();
+
+    const paths = [
+      '/api/notifications/id-invalido',
+      '/api/notifications/id-invalido/attempts',
+    ];
+
+    for (const path of paths) {
+      await request(app.getHttpServer())
+        .get(path)
+        .set('X-API-Key', apiKey)
+        .expect(400);
+    }
+  });
+
+  it('retorna 404 para uma notificação inexistente', async () => {
+    const { apiKey } = await createApplication();
+    const notificationId = randomUUID();
+
+    const paths = [
+      `/api/notifications/${notificationId}`,
+      `/api/notifications/${notificationId}/attempts`,
+    ];
+
+    for (const path of paths) {
+      const response = await request(app.getHttpServer())
+        .get(path)
+        .set('X-API-Key', apiKey)
+        .expect(404);
+
+      expect(response.body.message).toContain('Notificação não encontrada');
+    }
+  });
+
+  it('impede consultar notificações e tentativas de outra aplicação', async () => {
+    const appA = await createApplication();
+    const appB = await createApplication();
+
+    const template = await createTemplate(appA.application.id);
+
+    const created = await request(app.getHttpServer())
+      .post('/api/notifications')
+      .set('X-API-Key', appA.apiKey)
+      .send({
+        templateId: template.id,
+        recipient: 'cliente@exemplo.com',
+        data: { nome: 'Eduardo' },
+      })
+      .expect(202);
+
+    const notificationId = created.body.id as string;
+
+    await prisma.deliveryAttempt.create({
+      data: {
+        notificationId,
+        attemptNumber: 1,
+        status: 'SUCCESS',
+        errorCode: null,
+        errorMessage: null,
+      },
+    });
+
+    const paths = [
+      `/api/notifications/${notificationId}`,
+      `/api/notifications/${notificationId}/attempts`,
+    ];
+
+    // A aplicação B não pode acessar os dados da aplicação A.
+    for (const path of paths) {
+      await request(app.getHttpServer())
+        .get(path)
+        .set('X-API-Key', appB.apiKey)
+        .expect(404);
+    }
+
+    // A aplicação proprietária continua podendo consultar.
+    await request(app.getHttpServer())
+      .get(`/api/notifications/${notificationId}`)
+      .set('X-API-Key', appA.apiKey)
+      .expect(200);
+
+    const history = await request(app.getHttpServer())
+      .get(`/api/notifications/${notificationId}/attempts`)
+      .set('X-API-Key', appA.apiKey)
+      .expect(200);
+
+    expect(history.body).toHaveLength(1);
+  });
+
+  it('exige API Key nos dois endpoints de consulta', async () => {
+    const notificationId = randomUUID();
+
+    await request(app.getHttpServer())
+      .get(`/api/notifications/${notificationId}`)
+      .expect(401);
+
+    await request(app.getHttpServer())
+      .get(`/api/notifications/${notificationId}/attempts`)
+      .expect(401);
   });
 });
