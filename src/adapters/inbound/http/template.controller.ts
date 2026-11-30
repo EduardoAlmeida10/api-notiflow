@@ -10,6 +10,16 @@ import {
   ValidationPipe,
 } from '@nestjs/common';
 
+import {
+  ApiBadRequestResponse,
+  ApiConflictResponse,
+  ApiCreatedResponse,
+  ApiOperation,
+  ApiSecurity,
+  ApiTags,
+  ApiUnauthorizedResponse,
+} from '@nestjs/swagger';
+
 import { Prisma } from '../../../generated/prisma/client';
 
 import { ApiKeyGuard } from './api-key.guard';
@@ -25,6 +35,8 @@ import {
   TemplateAlreadyExistsError,
 } from '../../../application/use-cases/create-template';
 
+@ApiTags('Templates')
+@ApiSecurity('api-key')
 @Controller('templates')
 @UseGuards(ApiKeyGuard)
 export class TemplateController {
@@ -35,6 +47,35 @@ export class TemplateController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Cadastrar um template',
+    description:
+      'Cadastra um template de e-mail para a aplicação autenticada. ' +
+      'O template pode utilizar variáveis dinâmicas no formato {{variavel}}, ' +
+      'que serão preenchidas durante o envio das notificações.',
+  })
+  @ApiCreatedResponse({
+    description: 'Template cadastrado com sucesso.',
+    schema: {
+      example: {
+        id: '853d0f48-2337-44a0-804c-1a7be7c44454',
+        name: 'pedido_confirmado',
+        subject: 'Pedido {{numero}} confirmado!',
+        body: 'Olá, {{nome}}! Seu pedido {{numero}} foi confirmado.',
+        createdAt: '2026-11-30T12:00:00.000Z',
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Os dados fornecidos são inválidos.',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'API Key ausente, inválida ou inativa.',
+  })
+  @ApiConflictResponse({
+    description:
+      'Já existe um template com esse nome na aplicação autenticada.',
+  })
   async create(
     @Body(
       new ValidationPipe({

@@ -1,6 +1,14 @@
+import { ApiProperty } from '@nestjs/swagger';
 import { IsNotEmpty, IsString, Matches, MaxLength } from 'class-validator';
 
 export class CreateTemplateDto {
+  @ApiProperty({
+    description:
+      'Nome único do template dentro da aplicação. Aceita apenas letras minúsculas, números e underscore.',
+    example: 'pedido_confirmado',
+    maxLength: 100,
+    pattern: '^[a-z0-9_]+$',
+  })
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)
@@ -10,6 +18,12 @@ export class CreateTemplateDto {
   })
   name!: string;
 
+  @ApiProperty({
+    description:
+      'Assunto do e-mail. Pode conter variáveis dinâmicas no formato {{variavel}}.',
+    example: 'Pedido {{numero}} confirmado!',
+    maxLength: 200,
+  })
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)
@@ -18,6 +32,12 @@ export class CreateTemplateDto {
   })
   subject!: string;
 
+  @ApiProperty({
+    description:
+      'Corpo do e-mail. Pode conter variáveis dinâmicas que serão preenchidas com os dados da notificação.',
+    example: 'Olá, {{nome}}! Seu pedido {{numero}} foi confirmado.',
+    maxLength: 10000,
+  })
   @IsString()
   @IsNotEmpty()
   @MaxLength(10000)
