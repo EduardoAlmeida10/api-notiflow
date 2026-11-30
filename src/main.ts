@@ -1,6 +1,7 @@
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
@@ -24,9 +25,35 @@ async function bootstrap() {
     }),
   );
 
+  const swaggerConfig = new DocumentBuilder()
+    .setTitle('Notiflow API')
+    .setDescription(
+      'API reutilizável para gerenciamento e envio assíncrono de notificações por e-mail.',
+    )
+    .setVersion('1.0.0')
+    .addApiKey(
+      {
+        type: 'apiKey',
+        in: 'header',
+        name: 'X-API-Key',
+        description: 'Chave de autenticação da aplicação consumidora.',
+      },
+      'api-key',
+    )
+    .build();
+
+  const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
+
+  SwaggerModule.setup('api/docs', app, swaggerDocument);
+
   app.enableShutdownHooks();
 
   await app.listen(port);
+
+  const logger = new Logger('Bootstrap');
+  logger.log(
+    `Documentação Swagger disponível em http://localhost:${port}/api/docs`,
+  );
 }
 
 bootstrap().catch((error: unknown) => {
