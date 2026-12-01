@@ -1,177 +1,191 @@
 # Notiflow API
 
-![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
-![NestJS](https://img.shields.io/badge/NestJS-E0234E?style=for-the-badge&logo=nestjs&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
-![Prisma](https://img.shields.io/badge/Prisma-2D3748?style=for-the-badge&logo=prisma&logoColor=white)
-![Redis](https://img.shields.io/badge/Redis-FF4438?style=for-the-badge&logo=redis&logoColor=white)
-![BullMQ](https://img.shields.io/badge/BullMQ-EA4C46?style=for-the-badge)
-![Jest](https://img.shields.io/badge/Jest-C21325?style=for-the-badge&logo=jest&logoColor=white)
+O Notiflow é uma API de notificações por e-mail. Aplicações autenticadas cadastram templates, solicitam envios e consultam o status e as tentativas. Um worker processa as solicitações de forma assíncrona usando Redis e BullMQ.
 
-## Objetivo
-
-O **Notiflow** é um serviço reutilizável de notificações por e-mail, desenvolvido como trabalho acadêmico de Arquitetura de Software. Seu objetivo é permitir que diferentes sistemas utilizem uma API centralizada para cadastrar modelos de mensagens (*templates*) e solicitar notificações, sem precisar implementar a lógica de envio em cada aplicação.
-
-## Arquitetura
-
-O projeto utiliza **arquitetura hexagonal (Ports and Adapters)**, separando domínio, casos de uso e infraestrutura. A API é desenvolvida em **NestJS**, com **PostgreSQL e Prisma** para persistência. O processamento assíncrono usa **Redis e BullMQ**, por meio de um worker responsável pelo envio SMTP.
-
-```text
-Aplicações consumidoras
-         |
-     API NestJS
-         |
-   Casos de uso
-    /         \
-Prisma     NotificationQueue
-   |              |
-PostgreSQL    Redis/BullMQ → Worker → SMTP
-```
-
-> **Estado atual:** a API aceita solicitações de notificações e as coloca na fila. O worker preenche os templates, envia por SMTP e registra as tentativas. O worker repete falhas temporárias com limite e backoff; idempotência da solicitação e recuperação confiável ainda estão previstas.
+Este guia explica como instalar, executar e usar o projeto. Para entender as camadas, o fluxo de processamento e as limitações, consulte [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Para contribuir, consulte [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ## Pré-requisitos
 
-[![Node.js](https://img.shields.io/badge/Node.js-22%20LTS-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![npm](https://img.shields.io/badge/npm-10%2B-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/)
+- Node.js compatível com Prisma 7 (recomendado Node.js 22.12 ou superior) e npm.
+- PostgreSQL e Redis acessíveis pela API e pelo worker.
+- Um servidor SMTP para receber os e-mails ou o provedor simulado para testar sem envio real.
+- Git. Docker é opcional e pode ser usado para executar os serviços de apoio.
 
-Redis e PostgreSQL são necessários para executar a API e o worker.
+## Instalação
 
-## Como executar
-
-### 1. Clone o projeto
-
-```bash
-git clone <URL_DO_REPOSITORIO>
-cd <DIRETORIO_DO_PROJETO>
-```
-
-### 2. Instale as dependências
+### 1. Clone e instale as dependências
 
 ```bash
-npm install
+git clone https://github.com/EduardoAlmeida10/api-notiflow.git
+cd api-notiflow
+npm ci
 ```
+
+### 2. Inicie PostgreSQL, Redis e SMTP de teste
+
+Use serviços já instalados ou, por exemplo, inicie contêineres individuais com Docker:
+
+```bash
+docker run --name notiflow-postgres -e POSTGRES_USER=notiflow -e POSTGRES_PASSWORD=notiflow -e POSTGRES_DB=notiflow -p 5432:5432 -d postgres:16
+docker run --name notiflow-redis -p 6379:6379 -d redis:7
+docker run --name notiflow-mailpit -p 1025:1025 -p 8025:8025 -d axllent/mailpit
+```
+
+O Mailpit recebe os e-mails localmente; sua interface fica em `http://localhost:8025`. As senhas acima são apenas exemplos de desenvolvimento. Aguarde os serviços iniciarem antes de aplicar as migrations. O repositório ainda não possui arquivo Docker Compose; esses comandos são independentes.
 
 ### 3. Configure o ambiente
 
-Crie um arquivo `.env` com as variáveis exigidas pela configuração do projeto, especialmente a conexão com o PostgreSQL (`DATABASE_URL`). Se houver um `.env.example`, utilize-o como referência.
+Se ainda não tiver um `.env`, crie-o a partir de `.env.example`. Se o arquivo já existir, preserve suas configurações e confira as variáveis necessárias. No Windows PowerShell:
 
-### 4. Prepare o banco de dados
+```powershell
+Copy-Item .env.example .env
+```
 
-Inicie o PostgreSQL e execute:
+No Linux ou macOS:
+
+```bash
+cp .env.example .env
+```
+
+Edite `.env` para apontar para seus serviços. Para os contêineres do exemplo anterior, use:
+
+```env
+PORT=3000
+DATABASE_URL=postgresql://notiflow:notiflow@localhost:5432/notiflow
+REDIS_HOST=localhost
+REDIS_PORT=6379
+
+EMAIL_PROVIDER=smtp
+SMTP_HOST=localhost
+SMTP_PORT=1025
+SMTP_SECURE=false
+SMTP_FROM=notiflow@example.com
+SMTP_USER=
+SMTP_PASSWORD=
+
+NOTIFICATION_MAX_ATTEMPTS=3
+NOTIFICATION_BACKOFF_MS=1000
+```
+
+O arquivo `.env` é ignorado pelo Git: não publique senhas, API keys nem credenciais SMTP. Para outro servidor SMTP, ajuste os dados de conexão; `SMTP_USER` e `SMTP_PASSWORD` devem ser informados juntos quando houver autenticação. `SMTP_SECURE=true` usa TLS desde a conexão; com `false`, o cliente pode negociar STARTTLS se o servidor oferecer suporte.
+
+Para testar sem SMTP, configure `EMAIL_PROVIDER=simulated` e `SIMULATED_DELIVERY_MODE=success`, `temporary_failure` ou `permanent_failure`. Reinicie o worker após alterar a configuração. **No modo `success`, o status será `SENT`, mas nenhum e-mail será enviado.** Use a simulação em ambiente de teste.
+
+### 4. Gere o cliente Prisma e aplique as migrations
+
+Com PostgreSQL ativo e `DATABASE_URL` configurada:
 
 ```bash
 npx prisma generate
 npx prisma migrate deploy
 ```
 
-### 5. Inicie a API
+### 5. Inicie a API e o worker
+
+Em terminais separados, na pasta do projeto:
 
 ```bash
 npm run start:dev
 ```
 
-Por padrão, a API estará disponível em `http://localhost:3000`, com rotas sob o prefixo `/api`.
-
-## Como utilizar
-
-Os endpoints protegidos exigem uma API Key válida no cabeçalho `X-API-Key`, vinculada a uma aplicação previamente cadastrada no banco.
-
-**Cadastrar um template — `POST /api/templates`:**
-
-```bash
-curl -X POST http://localhost:3000/api/templates \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: <SUA_API_KEY>" \
-  -d '{"name":"pedido_confirmado","subject":"Pedido confirmado","body":"Olá, {{nome}}!"}'
-```
-
-**Solicitar uma notificação — `POST /api/notifications`:** recebe `templateId`, `recipient` e `data`, retornando `202 Accepted` quando a solicitação for aceita para processamento. O retorno não confirma a entrega.
-
-## Testes
-
-```bash
-npm run test
-npm run test:e2e
-```
-
-Os testes de integração utilizam PostgreSQL. Configure um banco exclusivo para testes antes de executá-los.
-
-### Worker e fila de exemplo (L1)
-
-Inicie um Redis acessível localmente e configure `REDIS_HOST` e `REDIS_PORT` no `.env`; os padrões são `localhost` e `6379`. Por exemplo, com Docker instalado:
-
-```bash
-docker run --name notiflow-redis -p 6379:6379 -d redis:7
-```
-
-Em um terminal, inicie o worker independente da API:
-
 ```bash
 npm run start:worker:dev
 ```
 
-Em outro terminal, publique uma tarefa de exemplo:
+A API usa a porta 3000 por padrão. Acesse `http://localhost:3000/api/health` para verificar a resposta da API e `http://localhost:3000/api/docs` para consultar e experimentar os endpoints no Swagger. O endpoint de saúde não confirma a entrega de mensagens nem o estado de todos os serviços.
+
+## Autenticação: cadastrar uma aplicação de teste
+
+Os endpoints de templates e notificações exigem uma aplicação ativa e uma API key no cabeçalho `X-API-Key`. Atualmente não há endpoint de cadastro de aplicações; o registro precisa ser feito no banco por um administrador.
+
+Para desenvolvimento local, gere uma chave e seu hash SHA-256:
 
 ```bash
-npm run queue:example
+node -e "const c=require('node:crypto'); const key='nf_'+c.randomBytes(32).toString('hex'); console.log('API key:',key); console.log('SHA-256:',c.createHash('sha256').update(key).digest('hex'))"
 ```
 
-O terminal do worker deve exibir a mensagem `Tarefa ... consumida: Olá do Notiflow!`. Para iniciar o worker sem modo de observação, use `npm run start:worker`. Esta fila é apenas uma demonstração; o mesmo worker também processa a fila de notificações.
+Guarde a chave: somente o hash deve ser armazenado no banco. Conecte-se ao PostgreSQL, por exemplo com `psql`, e execute o SQL abaixo substituindo `<HASH_SHA256>` pelo hash gerado:
 
-### Adaptador de fila de notificações (L2)
-
-O adaptador BullMQ publica na fila `notifications` uma tarefa `send-notification`, identificada pelo ID da notificação e contendo `{ notificationId }`. O worker consome essa fila para realizar o envio.
-
-Para testar o adaptador com um Redis de teste ativo, configure `REDIS_HOST` e `REDIS_PORT` e execute:
+Se estiver usando o contêiner PostgreSQL do exemplo de instalação, abra o `psql` com:
 
 ```bash
+docker exec -it notiflow-postgres psql -U notiflow -d notiflow
+```
+
+```sql
+INSERT INTO applications (id, name, api_key_hash, is_active, created_at, updated_at)
+VALUES (gen_random_uuid(), 'Aplicacao de teste', '<HASH_SHA256>', true, NOW(), NOW());
+```
+
+A API key deve ter o prefixo `nf_` seguido por 64 caracteres hexadecimais minúsculos. Não compartilhe a chave nem use credenciais de produção em testes.
+
+## Usando a API
+
+Os exemplos abaixo usam `curl` com sintaxe de Bash (por exemplo, Git Bash no Windows) e uma chave de teste. Substitua os valores entre `<...>` pelos seus dados. Também é possível executar as requisições pelo Swagger, usando **Authorize** para informar a API key. Para PowerShell, há exemplos ao final desta seção.
+
+### 1. Cadastre um template
+
+```bash
+curl -X POST http://localhost:3000/api/templates \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <SUA_API_KEY>' \
+  -d '{"name":"pedido_confirmado","subject":"Pedido {{numero}} confirmado","body":"Olá, {{nome}}! Seu pedido {{numero}} foi confirmado."}'
+```
+
+Uma resposta `201 Created` inclui o `id` do template. O nome deve ser único por aplicação e conter letras minúsculas, números ou `_`. O assunto pode ter até 200 caracteres e o corpo até 10.000.
+
+As variáveis usam `{{nome}}` ou `{{ nome }}`; seus nomes podem conter letras, números e `_`. Os valores aceitos são texto, números finitos e booleanos; zero, `false` e texto vazio são válidos. O preenchimento é literal, sem escape de HTML. A ausência de dados é detectada pelo worker durante o processamento.
+
+### 2. Solicite uma notificação
+
+```bash
+curl -X POST http://localhost:3000/api/notifications \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <SUA_API_KEY>' \
+  -H 'X-Idempotency-Key: pedido-123' \
+  -d '{"templateId":"<ID_DO_TEMPLATE>","recipient":"cliente@example.com","data":{"nome":"Luis","numero":"123"}}'
+```
+
+A resposta `202 Accepted` inclui o `id` da notificação. Ela confirma a aceitação para processamento, não a entrega do e-mail. O cabeçalho `X-Idempotency-Key` é opcional e aceita de 1 a 128 letras, números, ponto, hífen ou `_`. Para a mesma aplicação, repetir a chave e o mesmo conteúdo retorna a notificação existente; usar a chave com conteúdo diferente retorna `409 Conflict`.
+
+### 3. Consulte o status e as tentativas
+
+```bash
+curl -H 'X-API-Key: <SUA_API_KEY>' http://localhost:3000/api/notifications/<ID_DA_NOTIFICACAO>
+curl -H 'X-API-Key: <SUA_API_KEY>' http://localhost:3000/api/notifications/<ID_DA_NOTIFICACAO>/attempts
+```
+
+As consultas retornam somente notificações da aplicação autenticada. Os estados são `PENDING`, `PROCESSING`, `SENT` e `FAILED`; `SENT` indica que o provedor aceitou o envio, não que a mensagem chegou à caixa de entrada. No provedor simulado, `SENT` não representa um envio real.
+
+Falhas SMTP temporárias são repetidas conforme `NOTIFICATION_MAX_ATTEMPTS` e `NOTIFICATION_BACKOFF_MS`; falhas permanentes não são repetidas. Consulte os detalhes e as limitações em [Arquitetura](docs/ARCHITECTURE.md).
+
+### Exemplo no PowerShell
+
+Substitua a chave e, se desejar, o destinatário. Os comandos cadastram um template, enviam uma solicitação e consultam o resultado:
+
+```powershell
+$headers = @{ 'X-API-Key' = '<SUA_API_KEY>' }
+$template = Invoke-RestMethod -Method Post -Uri 'http://localhost:3000/api/templates' -Headers $headers -ContentType 'application/json' -Body (@{ name = 'pedido_confirmado'; subject = 'Pedido {{numero}} confirmado'; body = 'Olá, {{nome}}! Pedido {{numero}} confirmado.' } | ConvertTo-Json)
+$headers['X-Idempotency-Key'] = 'pedido-123'
+$notification = Invoke-RestMethod -Method Post -Uri 'http://localhost:3000/api/notifications' -Headers $headers -ContentType 'application/json' -Body (@{ templateId = $template.id; recipient = 'cliente@example.com'; data = @{ nome = 'Luis'; numero = '123' } } | ConvertTo-Json)
+Invoke-RestMethod -Uri "http://localhost:3000/api/notifications/$($notification.id)" -Headers $headers
+Invoke-RestMethod -Uri "http://localhost:3000/api/notifications/$($notification.id)/attempts" -Headers $headers
+```
+
+O processamento é assíncrono: consulte novamente se a notificação ainda estiver pendente.
+
+## Testes
+
+Configure bancos e filas exclusivos de teste. Os comandos de integração gravam e removem dados e devem apontar para um PostgreSQL e um Redis que não contenham dados de produção. `test:e2e` necessita PostgreSQL e Redis; `test:delivery` e `test:simulated` usam ambos; `test:redis` usa Redis; `test:smtp` inicia seu próprio servidor SMTP local.
+
+```bash
+npm run build
+npm run test -- --runInBand
+npm run test:e2e -- --runInBand
 npm run test:redis
-```
-
-A publicação pode ter resultado incerto se a conexão falhar após o Redis receber a tarefa; idempotência da solicitação e recuperação confiável de publicações continuam previstas para etapas posteriores.
-
-### Preenchimento de templates (L3)
-
-O `TemplateRenderer` preenche assunto e corpo usando variáveis como `{{nome}}` ou `{{ nome }}`. Os nomes podem conter letras, números e `_`; os valores aceitos são texto, números finitos e booleanos. Valores ausentes, nulos ou de outros tipos geram `TemplateVariablesError` com os nomes das variáveis afetadas. Valores vazios, zero e `false` são aceitos.
-
-O preenchimento é uma substituição literal, sem escape de HTML. O worker utiliza essa regra durante o processamento.
-
-### Envio de e-mail por SMTP (L4)
-
-O adaptador `NodemailerEmailSender` envia o assunto e o corpo em texto simples ao destinatário por SMTP. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` e `SMTP_FROM` no `.env`. Se o servidor exigir autenticação, informe também `SMTP_USER` e `SMTP_PASSWORD`. Use `SMTP_SECURE=true` para SMTP com TLS desde a conexão (por exemplo, porta 465); com `false`, o Nodemailer pode negociar STARTTLS quando o servidor oferecer suporte.
-
-Para verificar o adaptador com um servidor SMTP local criado pelo próprio teste:
-
-```bash
 npm run test:smtp
+npm run test:delivery
+npm run test:simulated
 ```
 
-O adaptador propaga falhas de envio. O worker utiliza o adaptador para enviar notificações e classifica falhas SMTP para decidir se deve tentar novamente.
-
-
-### Processamento de notificações (L5)
-
-Configure `DATABASE_URL`, Redis e as variáveis SMTP antes de iniciar a API e o worker. Cada tarefa pendente é reservada, o template é preenchido e o envio é tentado. O resultado é registrado na tentativa e no status da notificação. Para testar o fluxo completo com PostgreSQL e Redis de teste configurados, execute `npm run test:delivery`; o teste inicia seu próprio servidor SMTP local.
-
-Uma interrupção durante o processamento ou uma falha ao registrar o resultado pode deixar a notificação em `PROCESSING`; a recuperação segura e a confirmação de entrega ainda não estão implementadas.
-
-
-### Novas tentativas de envio (L6)
-
-Falhas SMTP com respostas 4xx e erros conhecidos de conexão são tratadas como temporárias. Respostas 5xx, templates inválidos e erros não classificados encerram o processamento como falhas permanentes. O BullMQ tenta novamente as falhas temporárias com espera exponencial, começando em `NOTIFICATION_BACKOFF_MS` (padrão: 1000 ms), até `NOTIFICATION_MAX_ATTEMPTS` tentativas totais (padrão: 3). Cada tentativa é registrada; ao esgotar o limite, a notificação fica `FAILED`.
-
-O SMTP pode aceitar uma mensagem antes de uma falha de conexão impedir a confirmação. Repetir nesse caso pode produzir uma mensagem duplicada. O mecanismo atual também não recupera automaticamente notificações interrompidas em `PROCESSING`; a garantia de entrega e a reconciliação exigem trabalho posterior.
-
-### Provedor simulado (L7)
-
-Por padrão, `EMAIL_PROVIDER=smtp` usa o servidor SMTP configurado. Para testar sem enviar e-mails, configure o worker com:
-
-```env
-EMAIL_PROVIDER=simulated
-SIMULATED_DELIVERY_MODE=success
-```
-
-O modo pode ser `success`, `temporary_failure` ou `permanent_failure`. Altere a configuração e reinicie o worker para trocar de modo. A simulação de falha temporária falha em todas as tentativas até atingir o limite configurado; a permanente termina na primeira tentativa. O modo `success` registra a notificação como `SENT`, mas **não envia nem entrega e-mail**. Use-o somente em ambiente de teste.
-
-Para testar os três modos com PostgreSQL e Redis de teste configurados, execute `npm run test:simulated`. O teste não utiliza SMTP nem envia mensagens reais.
+Para executar o teste de ponta a ponta com SMTP local, `test:delivery` cria seu próprio servidor e usa as variáveis de conexão de PostgreSQL e Redis. O comando `test:simulated` testa os três modos sem enviar e-mail real.
